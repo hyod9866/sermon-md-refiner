@@ -1,7 +1,9 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
+let fs = null;
+let path = null;
+try { fs = require('fs'); } catch (_) {}
+try { path = require('path'); } catch (_) {}
 const {
   Plugin,
   Modal,
@@ -179,7 +181,7 @@ function normalizeBibleRefsInLine(line, quoteStandalone = false, stripVerseQuote
     return `(${short} ${ch}:${vs.replace(/\\_/g, '-').replace(/\s+/g, '').replace(/[～~_＿]/g, '-')})`;
   });
 
-  // "(잠언27:5)" / "(고후 5:9~10)" -> "(잠 27:5)" / "(고후 5:9-10)"
+  // "(잠언27:5)" / "(고후 5:9~10)" / "(신11:26, 신30:15-19)" / "(욥22:24, 렘15:19)" -> normalized short book + space + chap:verse
   const parenBookRe = new RegExp(
     `\\(\\s*(${BOOK_PATTERN})\\s*(\\d{1,3})\\s*[:：]\\s*(\\d{1,3}(?:\\s*(?:[-~～_＿]|\\\\_)\\s*\\d{1,3})?)\\s*\\)`,
     'g'
@@ -187,6 +189,25 @@ function normalizeBibleRefsInLine(line, quoteStandalone = false, stripVerseQuote
   rest = rest.replace(parenBookRe, (_, bk, ch, vs) => {
     const short = BOOK_FULL_TO_SHORT.get(bk) || bk;
     return `(${short} ${ch}:${vs.replace(/\\_/g, '-').replace(/\s+/g, '').replace(/[～~_＿]/g, '-')})`;
+  });
+  const multiRefInsideParenRe = new RegExp(
+    `\\(([^()\\n]*?(?:${BOOK_PATTERN})\\s*\\d{1,3}\\s*[:：]\\s*\\d{1,3}[^()\\n]*)\\)`,
+    'g'
+  );
+  const singleRefTokenRe = new RegExp(
+    `(^|[,;\\s])(${BOOK_PATTERN})\\s*(\\d{1,3})\\s*[:：]\\s*(\\d{1,3}(?:\\s*(?:[-~～_＿]|\\\\_)\\s*\\d{1,3})?)`,
+    'g'
+  );
+  rest = rest.replace(multiRefInsideParenRe, (full, inner) => {
+    if (!/[,;]/.test(inner)) return full;
+    const normInner = inner
+      .replace(singleRefTokenRe, (_, sep, bk, ch, vs) => {
+        const short = BOOK_FULL_TO_SHORT.get(bk) || bk;
+        const lead = sep === ',' || sep === ';' ? `${sep} ` : sep;
+        return `${lead}${short} ${ch}:${vs.replace(/\\_/g, '-').replace(/\s+/g, '').replace(/[～~_＿]/g, '-')}`;
+      })
+      .replace(/([,;])\s{2,}/g, '$1 ');
+    return `(${normInner.trim()})`;
   });
 
   // Ensure a space after normalized Bible ref when immediately followed by verse/word: "(눅 9:51)예수께서" -> "(눅 9:51) 예수께서"
@@ -511,6 +532,10 @@ function splitInlineNumberedItemsPass(lines, isGeneralDoc = false) {
 
 function lines_pushSplitInlineNums(line, out) {
   let work = String(line || '');
+  // Split inline parenthesized Korean jamo outline items: "...함 ㈌성경을..." or "...함 (ㄴ)다음..."
+  // Require a word/punctuation char before whitespace so list prefixes like "- ㈀" are never split
+  work = work.replace(/([가-힣A-Za-z0-9.?!)"'”’\]])\s+([㈀-㈍](?=[가-힣A-Za-z0-9"'“‘(\[]))/g, '$1\n$2');
+  work = work.replace(/([가-힣A-Za-z0-9.?!)"'”’\]])\s+(\([ㄱ-ㅎ]\)(?=[가-힣A-Za-z0-9"'“‘(\[]))/g, '$1\n$2');
   // Split inline bold-wrapped sequential numbered items: "... 같다.** **6. 교회를..." or "...연약함 **3. 하나님이..."
   work = work.replace(/([.?!)"'”’가-힣\]\*])\s+(\*\*\d{1,2}[.)]\s*[^*\n]{2,})/g, '$1\n$2');
   // Split inline plain sequential numbered items after sentence end if line starts with N. or has bold N.: "5. ... 같다. 6. 교회를..."
@@ -565,7 +590,9 @@ function normalizeTightOutlineSpacing(rawTrimmed) {
   t = t.replace(/^(\d{1,2})\.(?=[가-힣A-Za-z"'“‘(\[])/, '$1. ');
   t = t.replace(/^(\d{1,2})\)(?=[가-힣A-Za-z"'“‘(\[])/, '$1) ');
   t = t.replace(/^(\(\d{1,2}\))(?=[가-힣A-Za-z"'“‘\[])/, '$1 ');
-  t = t.replace(/^-(?=[가-힣A-Za-z"'(①-⑳■●◆◩])/, '- ');
+  t = t.replace(/^([㈀-㈍])(?=[가-힣A-Za-z0-9"'“‘(\[])/, '$1 ');
+  t = t.replace(/^(\([ㄱ-ㅎ]\))(?=[가-힣A-Za-z0-9"'“‘(\[])/, '$1 ');
+  t = t.replace(/^-(?=[가-힣A-Za-z"'(①-⑳㈀-㈍■●◆◩])/, '- ');
   return t;
 }
 
@@ -586,7 +613,7 @@ function classifyOutlineLine(line) {
     return { kind: 'heading', level: mdHead[1].length, indent, leading, text: trimmed };
   }
   if (/^>/.test(trimmed)) return { kind: 'quote', indent, leading, text: trimmed };
-  const isOutlineDotBullet = /^[ㆍ·•]\s*(?:[①-⑳]|\d{1,2}\)|\d{1,2}\.\s|\(\d{1,2}\)|[가나다라마바사아자차카타파하]\.|[A-Za-z]\.)/.test(trimmed);
+  const isOutlineDotBullet = /^[ㆍ·•]\s*(?:[①-⑳]|[㈀-㈍]|\([ㄱ-ㅎ]\)|\d{1,2}\)|\d{1,2}\.\s|\(\d{1,2}\)|[가나다라마바사아자차카타파하]\.|[A-Za-z]\.)/.test(trimmed);
   if (/^(?:[-*+]\s+)/.test(trimmed) || isOutlineDotBullet) {
     const bulletBody = normalizeTightOutlineSpacing(trimmed.replace(/^(?:[-*+]\s+|[ㆍ·•]\s*)/, ''));
     // Unwrap "- 1) ..." / "ㆍ1) ...", "- (1) ..." / "ㆍ(1) ...", "- ① ..." / "ㆍ① ..."
@@ -779,7 +806,20 @@ function classifyOutlineLine(line) {
     };
   }
 
-  // Korean paren "(가)", Roman letter paren "a)", "(a)", fullwidth "Ａ."
+  // Korean paren "(가)", "㈀".."㈍", "(ㄱ)".."(ㅎ)", Roman letter paren "a)", "(a)", fullwidth "Ａ."
+  const jamoParen = trimmed.match(/^([㈀-㈍]|\([ㄱ-ㅎ]\))\s*(.+)$/);
+  if (jamoParen) {
+    return {
+      kind: 'outline_sub',
+      rank: 4,
+      headingRank: 6,
+      canBeHeading: false,
+      indent,
+      marker: jamoParen[1],
+      body: jamoParen[2],
+      text: trimmed
+    };
+  }
   const subAlpha = trimmed.match(/^(\([가-하]\)|[a-zA-Z]\)|\([a-zA-Z]\)|[Ａ-Ｚ]\.)\s*(.+)$/);
   if (subAlpha) {
     return {
@@ -863,6 +903,9 @@ function normBibleHangul(str) {
 }
 
 function getBibleVerseLookup(vaultBasePath) {
+  if (!fs || !path || typeof fs.existsSync !== 'function' || typeof path.join !== 'function' || typeof path.resolve !== 'function') {
+    return [];
+  }
   const roots = [];
   if (vaultBasePath) roots.push(vaultBasePath);
   if (typeof __dirname === 'string') {
@@ -874,8 +917,8 @@ function getBibleVerseLookup(vaultBasePath) {
   const maps = [];
   for (const root of roots) {
     if (!root) continue;
-    const bibDir = path.join(root, '_bibles');
     try {
+      const bibDir = path.join(root, '_bibles');
       if (!fs.existsSync(bibDir)) continue;
       for (const fname of ['개역한글.btx', '개역개정4판.btx']) {
         const fp = path.join(bibDir, fname);
@@ -910,7 +953,7 @@ function doesLineContinueBiblePassage(prevLine, curLine, bibleMaps) {
   if (!curTrim) return null;
   if (BIBLE_REF_HEADER_RE.test(curTrim)) return null;
   // Never absorb real headings/major symbols/outline markers ("### 1)", "## ▶", "1) ...")
-  if (/^(?:#{1,2}\s|[■●◆▲▶★◎◩]|[①-⑳]|\d+[.)]\s|[가-하]\.\s)/.test(curTrim)) return null;
+  if (/^(?:#{1,2}\s|[■●◆▲▶★◎◩]|[①-⑳]|[㈀-㈍]|\([ㄱ-ㅎ]\)|\d+[.)]\s|[가-하]\.\s)/.test(curTrim)) return null;
   if (/^#{3,6}\s+(?!\(\d{1,3}\))/.test(curTrim)) return null;
 
   const abbr = BOOK_FULL_TO_SHORT.get(hm[1]) || hm[1];
@@ -1401,13 +1444,13 @@ function shouldMergeProse(prevLine, nextLine, gapCount = 0) {
   // Inside an active ">..." range verse quote (or unclosed bracket), allow continuing even if next starts with (12) or - (10)
   if (!activeVerseQuote && !unclosedSpan) {
     if (isListLine(nextLine)) return false;
-    if (!nextIsInlineUnderline && /^(?:\*\*\s*)?(?:\(|\[|✓|✔|※|예\)|▶|●|■|◆|▲|★|◎|◩|•|◦|▪|\d+[.)]|[①-⑳]|[가-하]\.|[a-zA-Z]\.)/.test(n)) return false;
+    if (!nextIsInlineUnderline && /^(?:\*\*\s*)?(?:\(|\[|✓|✔|※|예\)|▶|●|■|◆|▲|★|◎|◩|•|◦|▪|\d+[.)]|[①-⑳]|[㈀-㈍]|[가-하]\.|[a-zA-Z]\.)/.test(n)) return false;
     if (nextIsInlineUnderline && /^\[\s*(?:마|막|눅|요|행|롬|고전|고후|갈|엡|빌|골|살전|살후|딤전|딤후|딛|몬|히|약|벧전|벧후|요일|이|삼|유|계|창|출|레|민|신)\s*\d+/.test(n)) return false;
     if (new RegExp(`^(?:${BOOK_PATTERN})\\s*\\(?\\d{1,3}\\s*[:：]`).test(n)) return false;
   } else {
     if (isListLine(nextLine) && !/^[-*+]\s+(?:\(\d{1,3}\)|\[\d{1,3}\])/.test(n)) return false;
     // Even inside active verse quote, never merge into headings/symbols/new Bible ref lines/outline items
-    if (/^(?:✓|✔|※|예\)|▶|●|■|◆|▲|★|◎|◩|•|◦|▪|[①-⑳]|\d+[.)]|[가-하]\.|[a-zA-Z]\.)/.test(n)) return false;
+    if (/^(?:✓|✔|※|예\)|▶|●|■|◆|▲|★|◎|◩|•|◦|▪|[①-⑳]|[㈀-㈍]|\([ㄱ-ㅎ]\)|\d+[.)]|[가-하]\.|[a-zA-Z]\.)/.test(n)) return false;
     if (new RegExp(`^\\(?(?:${BOOK_PATTERN})\\s*\\d{1,3}\\s*[:：]`).test(n)) return false;
   }
 
@@ -2885,10 +2928,11 @@ const KO_SPACING_TABLES = {
   multiParticles: [
     '에서부터', '에서까지', '으로부터', '에게서', '에게는', '에서도', '에게도',
     '으로는', '으로서', '으로써', '이라도', '이라고', '이라는', '에서는',
-    '로부터', '까지도', '까지는', '까지의', '부터는', '부터의', '마저도', '조차도'
+    '로부터', '까지도', '까지는', '까지의', '부터는', '부터의', '마저도', '조차도',
+    '께로서', '께로부터', '께로는', '께로도', '께로만', '께서는', '께서도'
   ],
   // 제42항: 관형형(ㄴ/ㄹ/는/던/란/라는) 뒤 의존명사 및 고빈도 명사('일', '경우', '필요')
-  boundNounsRe: '(?:것은|것이|것을|것도|것만|것이다|것입니다|것이었다|것이었으며|것이며|것이고|것으로|것처럼|것과|것에|것같[다은이지아]|것|상태에서|상태에|상태로|상태가|상태는|상태를|때가|때에|때의|때부터|때까지|때마다|때는|때를|때|중에|중에서|중이다|중인|중이며|중이었다|분이|분은|분을|분들|분께|분께서|곳에|곳에서|곳으로|곳이|곳은|곳을|데에|데가|데는|데를|바가|바는|바를|바로|줄을|줄로|줄이|줄은|듯하|듯이|듯싶|채로|셈이다|셈이|셈은|셈을|터이다|터라|터에|뿐만|뿐이다|뿐아니라|일이|일은|일을|일도|일에|일이다|경우가|경우는|경우를|경우에|경우이다|경우입니다|경우|필요가|필요는|필요를|필요에|필요하다|필요)',
+  boundNounsRe: '(?:것은|것이|것을|것도|것만|것이다|것입니다|것이었다|것이었으며|것이며|것이고|것으로|것처럼|것과|것에|것같[다은이지아]|것|상태에서|상태에|상태로|상태가|상태는|상태를|때가|때에|때의|때부터|때까지|때마다|때는|때를|때|중에|중에서|중이다|중인|중이며|중이었다|분이|분은|분을|분들|분께|분께서|곳에|곳에서|곳으로|곳이|곳은|곳을|데에|데가|데는|데를|바가|바는|바를|바로|줄을|줄로|줄이|줄은|듯하|듯이|듯싶|채로|셈이다|셈이|셈은|셈을|터이다|터라|터에|뿐만|뿐이다|뿐아니라|일이|일은|일을|일도|일에|일이다|경우가|경우는|경우를|경우에|경우이다|경우입니다|경우|필요가|필요는|필요를|필요에|필요하다|필요|가능성이|가능성은|가능성을|가능성도|가능성만|가능성에|가능성|복음이|복음은|복음을|복음에|복음의|복음도|복음만|복음으로|복음과|복음와|복음|가르침이|가르침은|가르침을|가르침에|가르침의|가르침도|가르침만|가르침)',
   // 제45·48항: 접속사·부사·자주 붙는 주어+조사·호칭
   leadWords: '그리고|그러나|그런데|하지만|그러므로|따라서|그래서|왜냐하면|또한|역시|특히|반드시|항상|이미|아직|결코|오직|다만|비록|만약|만일|결국|실제로|실로|참으로|분명히|성경은|하나님은|하나님이|하나님께|하나님을|예수님은|예수님이|예수님을|성령님은|성령님이|성령을|바울은|바울이|바울을|베드로는|베드로가|모세는|모세가|다윗은|다윗이|아브라함은|아브라함이|우리는|우리가|우리를|우리에게',
   adverbs: '아주|매우|너무|정말|진짜|가장|제일|꽤|상당히|대단히|무척|훨씬|조금|약간|다소|비교적|상대적으로',
@@ -2929,7 +2973,7 @@ function getHangulJongseong(ch) {
 }
 
 function fixKoreanSpacingOffline(line) {
-  if (!line || !/[가-힣]{4,}/.test(line)) return line;
+  if (!line || (!/[가-힣]{4,}/.test(line) && !/(?:께\s+(?:로서|로부터|로는)|우리가\s+운데|구원의\s+심)/.test(line))) return line;
   const saved = [];
   let work = String(line).replace(/(`[^`]+`|!\[\[[^\]]+\]\]|\[\[[^\]]+\]\]|https?:\/\/[^\s)]+|<[^>]+>)/g, (m) => {
     saved.push(m);
@@ -2950,19 +2994,26 @@ function fixKoreanSpacingOffline(line) {
     s = s.replace(/([가-힣\)”’"']\.)(?=[가-힣0-9\(“‘"'])/g, '$1 ');
     s = s.replace(/([가-힣\)”’"'],)(?=[가-힣\(“‘"'])/g, '$1 ');
 
-    // 제43항: 수·단위 명사 분리 ('2차전도여행', '약300년정도된')
+    // 제43항: 수·단위 명사 분리 ('2차전도여행', '약300년정도된') — '8절에도/8절에서' 등 조사는 분리 제외
     s = s.replace(/(^|\s)(약|총|매|각)(\d+)/g, '$1$2 $3');
-    s = s.replace(/(\d+[차회번개명권장절편월일])(?=[가-힣]{2,})/g, '$1 ');
+    s = s.replace(/(\d+[차회번개명권장절편월일])(?!(?:에도|에는|에만|에서|에게|으로|부터|까지|이나|라도|마다|조차|마저|처럼|같이|보다)(?=[가-힣\s.,!?]|$))(?=[가-힣]{2,})/g, '$1 ');
+    s = s.replace(/(\d+[차회번개명권장절편월일]) (에도|에는|에만|에서|에게|으로|부터|까지|은|는|이|가|을|를|의|에|로|와|과|도|만)(?=[가-힣\s.,!?]|$)/g, '$1$2');
     s = s.replace(/(\d+(?:년|개월|일|명|권|차))(정도|가량|여|쯤|이상|이하|미만|전후)(?=[가-힣]*)/g, '$1 $2 ');
 
     for (const [re, rep] of KO_SPACING_TABLES.exactPairs) s = s.replace(re, rep);
-    // 이미 잘못 띄어진 '~한 다면/~한 다고/~한 다는/~한 다며' 복원
+    // 이미 잘못 띄어진 '~한 다면/~한 다고/~한 다는/~한 다며', '~다 고/는/면/며', '~대해 서', '~께 로서', '우리가 운데', '구원의 심' 복원
     s = s.replace(/([가-힣]*[한된]) (다면|다고|다는|다며)(?=[가-힣\s.,!?]|$)/g, '$1$2');
+    s = s.replace(/([가-힣]*(?:있|없|하|했|한|되|됐|된|아니다?|입니|합니|습니|옵니)다) (고|는|면|며|가|니|거나|든지|더라)(?=[가-힣\s.,!?]|$)/g, '$1$2');
+    s = s.replace(/(대해|관해|따라|의해|통해|위해|인해) 서(?=[은는도만]|[\s.,!?]|$)/g, '$1서');
+    s = s.replace(/([가-힣]+께)\s+(로서|로부터|로는|로만|로도|서는|서도|서만)(?=[가-힣\s.,!?]|$)/g, '$1$2');
+    s = s.replace(/우리가\s+운데(?=[가-힣\s.,!?]|$)/g, '우리가운데');
+    s = s.replace(/구원의\s+심(?=[이을은에의하한해했]|[\s.,!?]|$)/g, '구원의심');
 
     s = s.replace(/[가-힣]{4,}/g, (tok) => {
       let t = tok;
       // 제41항: 복합·전치 조사 구문
-      t = t.replace(/([가-힣]{1,})(에대해|에대한|에대하여|에관해|에관한|에따라|에따른|에의해|에의한|을통해|를통해|을통하여|를통하여|을위해|를위해|을위하여|를위하여|로인해|로인하여|으로인해|으로인하여)(?=[가-힣]*)/g, (_, a, b) => `${a}${b[0]} ${b.slice(1)} `);
+      t = t.replace(/([가-힣]{1,})(에대해서|에대해|에대한|에대하여|에관해서|에관해|에관한|에따라서|에따라|에따른|에의해서|에의해|에의한|을통해서|를통해서|을통해|를통해|을통하여|를통하여|을위해서|를위해서|을위해|를위해|을위하여|를위하여|로인해서|으로인해서|로인해|로인하여|으로인해|으로인하여)(?=[가-힣]*)/g, (_, a, b) => `${a}${b[0]} ${b.slice(1)} `);
+      t = t.replace(/([가-힣]{2,})에서(?!(?:부터|까지|는|도|만|의|나|라도|야|조차|마저))(?=[가-힣]{2,})/g, '$1에서 ');
       t = t.replace(multiParticleRe, (m, stem, p) => (stem === '이' || stem === '그' || stem === '저') ? m : `${stem}${p} `);
 
       // 제42항: 관형형(ㄴ/ㄹ/는/던/란/라는) + 의존명사 ('수', '것', '상태', '때', '중', ...)
@@ -2983,26 +3034,36 @@ function fixKoreanSpacingOffline(line) {
       // 제47항: 보조용언 ('~고 있~', '~지 못하/않~', '~게/케/도록 하/되~', '~아/어야 하/되~', '~라고 하~', 종결어미)
       t = t.replace(/([가-힣]{2,})(하고|되고|가고|오고|보고|알고|믿고|살고|듣고|받고|쓰고|읽고)(있[다는데어었습니]|싶[다은어])/g, '$1$2 $3');
       // '있다/없다/있지만/없지만' 등 앞·뒤 띄어쓰기 (맛있다/멋있다/재미있다 및 ~없이 부사 제외)
-      t = t.replace(/([가-힣]{2,})(있|없)(다|고|지|지만|지도|으나|으면|으니|어서|어도|어야|을|을까|는데|는|었[다어고니]|겠|습니|옵)/g, (m, stem, v, end) => {
+      t = t.replace(/([가-힣]{2,})(있|없)(다|고|지|지만|지도|으나|으면|으니|어서|어도|어야|을|을까|는데|는|기(?:에|는|도|만|로|까지)?|었[다어고니]|겠|습니|옵)/g, (m, stem, v, end) => {
         if (v === '있' && /(?:맛|멋|재미)$/.test(stem)) return m;
         if (/(?:하고|되고|가고|오고|보고|알고|믿고|살고|듣고|받고|쓰고|읽고)$/.test(stem)) return `${stem} ${v}${end}`;
         return `${stem} ${v}${end}`;
       });
-      t = t.replace(/(있|없)(다|지만|으나|으면|으니|어서|어도|어야|는데|었다|습니다)(?=[가-힣]{2,})/g, '$1$2 ');
+      t = t.replace(/(있|없)(다|지만|으나|으면|으니|어서|어도|어야|는데|었다|습니다)(?!(?:고|는|면|며|가|니|거나|든지|더라))(?=[가-힣]{2,})/g, '$1$2 ');
       t = t.replace(/([가-힣]+)(지는|지도|지만|지)(못[하해했할]|않[다는다는데었았습니]|아니하|말[고라자])/g, '$1$2 $3');
-      t = t.replace(/([가-힣]{2,})(게|케|도록)(하[다라란는고며면]|되[다어었는고될])/g, '$1$2 $3');
-      t = t.replace(/([가-힣]+)(아야|어야|여야|돼야|해야)(한|할|함|했|하[다라란는고며면]|되[다어었는고될])/g, '$1$2 $3');
-      t = t.replace(/([가-힣]{2,})(이라고|라고)(한다|했다|하였다|말한다|부른다|생각한다|여긴다|불린다|볼수|할수)/g, '$1$2 $3');
+      t = t.replace(/([가-힣]+)(지|치)(말아야|말고|말라|말자|말아|맙시다|마라)(?=[가-힣\s.,!?]|$)/g, '$1$2 $3');
+      t = t.replace(/([가-힣]+기)(도)(하면서|하고|하며|하면|한다|했다|하였다|하다|하지|하지만|하는데)(?=[가-힣\s.,!?]|$)/g, '$1$2 $3');
+      t = t.replace(/([가-힣]+)(게|케|도록)(하[다라란는고며면한할함했해]|(?:되[다어었는고]|된다|될|됨|됐))/g, '$1$2 $3');
+      t = t.replace(/([가-힣]+)(아야|어야|여야|돼야|해야)(한|할|함|했|하[다라란는고며면]|(?:되[다어었는고]|된다|될|됨|됐))/g, '$1$2 $3');
+      t = t.replace(/([가-힣]{2,})(이라고|라고)(한다|했다|하였다|말한다|부른다|생각한다|여긴다|불린다|볼수|할수|한$|할$|함$|했|해$|하[는고며면])/g, '$1$2 $3');
+      t = t.replace(/([가-힣]+다고)(한$|할$|함$|했|해$|하[는고며면]|한다|했다|하였다)/g, '$1 $2');
       t = t.replace(/(것은|것이|것을|것도)(아니다|아니라|아닌|있다|없다|같다)/g, '$1 $2');
-      t = t.replace(/([가-힣]{2,})(있다|없다|아니다|한다|했다|하였다|된다|되었다|됐다|하신다|하시다|입니다|합니다|했습니다|됩니다|되었습니다)(?=[가-힣]{2,})/g, '$1$2 ');
+      t = t.replace(/([가-힣]{2,})(있다|없다|아니다|한다|했다|하였다|된다|되었다|됐다|하신다|하시다|입니다|합니다|했습니다|됩니다|되었습니다)(?!(?:고|는|면|며|가|니|거나|든지|더라))(?=[가-힣]{2,})/g, '$1$2 ');
 
       // 제45·48항: 접속사/부사/호칭/관형어 + 명사/용언
       t = t.replace(leadWordRe, (m, w, offset, full) => {
         const rest = full.slice(offset + w.length);
         if (w === '그런데' && /^(?:도|는|요|만|서)/.test(rest)) return m;
+        if (w.endsWith('께') && /^(?:로서|로부터|로는|로만|로도|로$|서|서는|서도|서만)/.test(rest)) return m;
+        if (w === '우리가' && /^(?:운데|족|정|치|진|득|장)/.test(rest)) return m;
+        if (w === '하나님은' && /^혜/.test(rest)) return m;
+        if ((w.endsWith('이') || w.endsWith('가')) && /^(?:라고|라는|라며|라면|라서)/.test(rest)) return m;
         return `${w} `;
       });
       t = t.replace(adverbRe, '$1 $2');
+      t = t.replace(/^더(?=(?:위험|크|큰|작|많|적|좋|나쁘|높|깊|중요|필요|강하|강한|약하|약한|심하|심한|분명|확실|구체|자세|정확|빠르|느리|어렵|쉬운|쉽|귀한|귀하|복된|거룩|완전|온전|건강|행복|슬프|기쁘|아프|힘든|힘들|잘|못|많이|적게|크게|작게|높이|깊이|빨리|천천히|오래|멀리|가까이|일찍|늦게))/g, '더 ');
+      t = t.replace(/^우리(?=(?:안|속|앞|뒤|위|아래|옆|사이|곁|중|가운데|나라|교회|삶|마음|영혼|가정|자녀|모두|함께|서로|주님|하나님|예수님|성령님)(?:[가-힣]|$))/g, '우리 ');
+      t = t.replace(/^거짓(?=(?:교리|선지자|교사|목자|사도|증거|증언|영|복음|우상|평화|신앙|믿음|행위|사랑|기쁨|소망))/g, '거짓 ');
       t = t.replace(/([가-힣]{1,}에)(대한|관한|따른|위한|통한)(?!민국|예수교)([가-힣]{2,})/g, '$1 $2 $3');
       t = t.replace(/^(대한|관한|따른|위한|통한)(?!민국|예수교)([가-힣]{3,})/g, '$1 $2');
       t = t.replace(modifierRe, (m, mod, rest) => {
@@ -3011,14 +3072,14 @@ function fixKoreanSpacingOffline(line) {
       });
       t = t.replace(/([가-힣]{2,})(목사|전도사|장로|집사|권사|선교사|사역자)(가|는|은|이|를|을|에게|께|와|과)(?=[가-힣]{2,})/g, '$1 $2$3 ');
 
-      // 제41항: 관형격 조사 '~의' 뒤 띄어쓰기 (회의실/주의사항/정의감 등 한자어 복합명사 제외)
+      // 제41항: 관형격 조사 '~의' 뒤 띄어쓰기 (회의실/주의사항/정의감/구원의심 등 한자어·복합명사 제외)
       t = t.replace(/([가-힣]{2,})의(?=[가-힣]{1,})/g, (m, stem, offset, full) => {
         const rest = full.slice(offset + stem.length + 1);
         if (rest.length === 1 && !/^(?:뜻|길|빛|집|삶|때|일|꿈|힘|말|눈|손|입|몸|빵|물|불|문|땅|별|해|달|복|죄|화|피|살)$/.test(rest)) return m;
-        if (/(?:회|동|주|정|결|예|고|본|진|국|민|협|심|건|발|대)$/.test(stem) && /^(?:실|장|서|록|중|하|감|력|사항|롭|바른|적|여부|미|원)/.test(rest)) {
+        if (/(?:회|동|주|정|결|예|고|본|진|국|민|협|심|건|발|대|구원|선|창|윤리|도|호)$/.test(stem) && /^(?:실|장|서|록|중|하|감|력|사항|롭|바른|적|여부|미|원|심|지|식|문)/.test(rest)) {
           return m;
         }
-        if (/^(?:미하|미가|미는|미를|미로|미있|미없|심하|지하|논하|도적|식하|원들|사들)/.test(rest)) {
+        if (/^(?:심(?:이|을|은|에|의|하|한|해|했|$)|미(?:하|가|는|를|로|있|없)|식(?:이|을|은|하)|지(?:가|는|를|하)|견(?:이|을|은)|도(?:가|를|적)|무(?:가|를|적)|논(?:하)|원(?:들|이|은)|사(?:들|가|는)|외(?:로|의)|롭|인(?:이|은|을|들)|탁|복|례)/.test(rest)) {
           return m;
         }
         return `${stem}의 `;
@@ -3026,13 +3087,13 @@ function fixKoreanSpacingOffline(line) {
       // 제41·48항: 관형형/보조사 '~는' 뒤 띄어쓰기 (동사 어미 '~는데/~는지/~는가/~는다/~는군' 제외)
       t = t.replace(/([가-힣]{1,})는(?=[가-힣]{2,})/g, (m, stem, offset, full) => {
         const rest = full.slice(offset + stem.length + 1);
-        if (/^(?:데요|데도|데|지만|지도|지라도|지|가요|가보다|가|다는|다고|다면|다|군|구|니|냐|걸)/.test(rest)) return m;
+        if (/^(?:데요|데도|데|지만|지도|지라도|지|가요|가보다|가(?![가-힣])|다는|다고|다면|다|군|구|니|냐|걸)/.test(rest)) return m;
         if (/^(?:하|되|가|오|보|듣|받|주|쓰|읽|믿|사|알|있|없|크|작|많|적|좋|같)$/.test(stem)) return `${stem}는 `;
         if (stem.length >= 2) return `${stem}는 `;
         return m;
       });
-      // 제41·48항: ㄴ받침 형용사/관형형('~한/~된/~로운/~다운/~스러운/~하신/~받은/~있는/~없는' 및 고유어 관형형) 뒤 띄어쓰기
-      t = t.replace(/([가-힣]{2,}(?:로운|다운|스러운|하신|받은|있는|없는))(?=[가-힣]{2,})/g, '$1 ');
+      // 제41·48항: ㄴ받침 형용사/관형형('~한/~된/~로운/~다운/~스러운/~하신/~받은/~있는/~없는/~적인' 및 고유어 관형형) 뒤 띄어쓰기
+      t = t.replace(/([가-힣]{2,}(?:로운|다운|스러운|하신|받은|있는|없는|적인))(?=[가-힣]{2,})/g, '$1 ');
       t = t.replace(/([가-힣]{1,}(?:한|된))(?=[가-힣]{2,})/g, (m, stem, offset, full) => {
         if (/^(?:요한|대한|제한|무한|북한|남한|한국|한글|한계|한번|한자|한강|한숨|한평생|한마음|한사람)$/.test(stem)) return m;
         const rest = full.slice(offset + stem.length);
@@ -3045,6 +3106,12 @@ function fixKoreanSpacingOffline(line) {
       t = t.replace(afterUiRe, '$1$2 $3');
       t = t.replace(afterCaseAdvRe, '$1$2 $3');
       t = t.replace(afterObjVerbRe, '$1$2 $3');
+      t = t.replace(/([가-힣]{2,})(을|를)(한$|할$|함$|했|해$|하(?:는|고|여|며|면|지|야|자|다|라|셨|시))/g, '$1$2 $3');
+      t = t.replace(/([가-힣]{2,})(말(?:이|은|을|에|로|도|만|과|의|씀))(?=[가-힣\s.,!?]|$)/g, (m, stem, noun) => {
+        if (/(?:거짓|혼잣|옛)$/.test(stem)) return m;
+        const jong = getHangulJongseong(stem[stem.length - 1]);
+        return (jong === 4 || jong === 8) ? `${stem} ${noun}` : m;
+      });
       t = t.replace(/([가-힣]{2,})(이|가)(된|되는|되어|될|많[다은고는데었]|적[다은고는데었]|크[다은고]|작[다은고]|좋[다은고]|나쁘[다은고]|다르[다은고]|같[다은고]|많기|적기|있기|없기|있는|없는|있다|없다|있고|없고|아니다|아니라|아닌)(?=[가-힣]*)/g, '$1$2 $3');
       t = t.replace(/([가-힣]{2,})(으로|로)(구원|말미암|인해|인하여|나아|향하|변화|회복|살아|들어가|나아가)/g, '$1$2 $3');
       t = t.replace(/([가-힣]{2,})(그러면|그러므로|그러나|그런데|따라서|그래서)(?=[가-힣]*)/g, '$1 $2');
