@@ -1564,41 +1564,45 @@ function padGeneralStandaloneBibleVerses(lines) {
 function extractOutlineTagFromContent(text) {
   const t = normalizeTightOutlineSpacing(String(text || '').trim());
   if (!t) return null;
-  const symM = t.match(/^([■●◆▲▶★◎◩])\s+(.+)$/);
+  const plain = t
+    .replace(/^\*\*([^*\n]{1,12}?)\*\*(?=\s|$)/, '$1')
+    .replace(/^\*\*(?=[■●◆▲▶★◎◩ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\dA-Za-z①-⑳])/, '')
+    .trim();
+  const symM = plain.match(/^([■●◆▲▶★◎◩])\s+(.+)$/);
   if (symM) {
     return { family: `sym_${symM[1]}`, sym: symM[1], rank: 1, ordinal: 0, text: t };
   }
-  const romanM = t.match(/^([ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|[IVX]{1,4})\.\s+(.+)$/);
+  const romanM = plain.match(/^([ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|[IVX]{1,4})\.\s+(.+)$/);
   if (romanM) {
     return { family: 'roman', rank: 1, ordinal: 0, text: t };
   }
-  const numDot = t.match(/^(\d{1,2})\.\s+/);
+  const numDot = plain.match(/^(\d{1,2})\.\s+/);
   if (numDot) return { family: 'num_dot', rank: 2, ordinal: parseInt(numDot[1], 10), text: t };
-  const circled = t.match(/^([①-⑳])\s*/);
+  const circled = plain.match(/^([①-⑳])\s*/);
   if (circled) return { family: 'circled', rank: 3, ordinal: circled[1].charCodeAt(0) - 0x2460 + 1, text: t };
-  const halfP = t.match(/^(\d{1,2})\)\s+/);
+  const halfP = plain.match(/^(\d{1,2})\)\s+/);
   if (halfP) return { family: 'half_paren', rank: 4, ordinal: parseInt(halfP[1], 10), text: t };
-  const fullP = t.match(/^\((\d{1,2})\)\s+/);
+  const fullP = plain.match(/^\((\d{1,2})\)\s+/);
   if (fullP) return { family: 'full_paren', rank: 4.5, ordinal: parseInt(fullP[1], 10), text: t };
-  const korDot = t.match(/^([가나다라마바사아자차카타파하])\.\s*/);
+  const korDot = plain.match(/^([가나다라마바사아자차카타파하])\.\s*/);
   if (korDot) {
     const kOrder = '가나다라마바사아자차카타파하'.indexOf(korDot[1]) + 1;
     return { family: 'kor_dot', rank: 5, ordinal: kOrder, text: t };
   }
-  const korP = t.match(/^\(([가나다라마바사아자차카타파하])\)\s*/);
+  const korP = plain.match(/^\(([가나다라마바사아자차카타파하])\)\s*/);
   if (korP) {
     const kOrder = '가나다라마바사아자차카타파하'.indexOf(korP[1]) + 1;
     return { family: 'kor_paren', rank: 6, ordinal: kOrder, text: t };
   }
-  const capA = t.match(/^([A-Z])\.\s+(.+)$/);
+  const capA = plain.match(/^([A-Z])\.\s+(.+)$/);
   if (capA && !/^[A-Z]\./.test(capA[2])) {
     return { family: 'cap_alpha', rank: 4.8, ordinal: capA[1].charCodeAt(0) - 64, text: t };
   }
-  const lowA = t.match(/^([a-z])\.\s+(.+)$/);
+  const lowA = plain.match(/^([a-z])\.\s+(.+)$/);
   if (lowA && !/^[a-z]\./.test(lowA[2])) {
     return { family: 'lower_alpha', rank: 5.8, ordinal: lowA[1].charCodeAt(0) - 96, text: t };
   }
-  const alphaP = t.match(/^([a-zA-Z])\)\s*/);
+  const alphaP = plain.match(/^([a-zA-Z])\)\s*/);
   if (alphaP) {
     return { family: 'alpha_paren', rank: 6, ordinal: alphaP[1].toLowerCase().charCodeAt(0) - 96, text: t };
   }
@@ -2155,9 +2159,9 @@ function reconcileDocumentStructure(lines, opts) {
   }
 
   // 2-outline-doc: Parent-Scoped Outline Family Consistency
-  // Unify unpromoted siblings / mixed headings of the SAME outline family under the SAME parent level (never flattening ### 1) under ## 2. up to ## 1)).
-  const DOC_ALIGN_FAMILIES = new Set(['num_dot', 'full_paren', 'half_paren', 'cap_alpha', 'lower_alpha', 'kor_dot']);
-  const docAlignRanks = { cap_alpha: 1, num_dot: 2, half_paren: 3, full_paren: 4, circled: 4.5, kor_dot: 5, lower_alpha: 5.5 };
+  // Unify unpromoted siblings / mixed headings of the SAME outline family across the document & under parent levels
+  const DOC_ALIGN_FAMILIES = new Set(['roman', 'cap_alpha', 'num_dot', 'full_paren', 'half_paren', 'lower_alpha', 'kor_dot']);
+  const docAlignRanks = { roman: 0.5, cap_alpha: 1, num_dot: 2, half_paren: 3, full_paren: 4, circled: 4.5, kor_dot: 5, lower_alpha: 5.5 };
   const getParentScopeInfo = (pLines, targetFamilies) => {
     const pStack = []; // { idx, level, family, rank }
     const scopes = new Array(pLines.length).fill(null);
@@ -2190,6 +2194,7 @@ function reconcileDocumentStructure(lines, opts) {
   };
 
   const docAlignedFamilies = new Set();
+  const establishedFamilyLevel = new Map();
   for (const fam of DOC_ALIGN_FAMILIES) {
     const isNumericFam = NUMERIC_OUTLINE_FAMILIES.has(fam);
     const scopes = getParentScopeInfo(parsed, DOC_ALIGN_FAMILIES);
@@ -2226,6 +2231,52 @@ function reconcileDocumentStructure(lines, opts) {
       }
     }
 
+    // Document-wide consistency for roman (I., II., III.) and cap_alpha (A., B., C.) when already established as headings
+    if (fam === 'roman' || fam === 'cap_alpha') {
+      const allHeadings = Array.from(tierStats.values()).flatMap((t) => t.headings);
+      if (allHeadings.length > 0) {
+        const minParentFloor = fam === 'cap_alpha' && establishedFamilyLevel.has('roman')
+          ? establishedFamilyLevel.get('roman') + 1
+          : 1;
+        const maxParLvl = Math.max(0, ...allHeadings.map((h) => h.parentLevel));
+        const freq = new Map();
+        for (const h of allHeadings) freq.set(h.level, (freq.get(h.level) || 0) + 1);
+        let chosenLvl = allHeadings[0].level;
+        let bestScore = -1;
+        for (const [lvl, cnt] of freq.entries()) {
+          if (lvl >= minParentFloor && (cnt > bestScore || (cnt === bestScore && lvl > chosenLvl))) {
+            bestScore = cnt;
+            chosenLvl = lvl;
+          }
+        }
+        chosenLvl = Math.min(maxHeadingLevel, Math.max(minParentFloor, maxParLvl > 0 ? Math.max(chosenLvl, 2) : chosenLvl));
+        let changedDocFam = false;
+        for (const t of tierStats.values()) {
+          for (const h of t.headings) {
+            if (h.level !== chosenLvl) {
+              out[h.idx] = `${'#'.repeat(chosenLvl)} ${h.body}`;
+              changedDocFam = true;
+            }
+          }
+          for (const pBucket of t.byParentIdx.values()) {
+            for (const uIdx of pBucket.unpromoted) {
+              const p = parsed[uIdx];
+              if (!/^>/.test(p.body || '') && p.tag.text.length <= 1200) {
+                out[uIdx] = `${'#'.repeat(chosenLvl)} ${p.tag.text}`;
+                changedDocFam = true;
+              }
+            }
+          }
+        }
+        establishedFamilyLevel.set(fam, chosenLvl);
+        docAlignedFamilies.add(fam);
+        if (changedDocFam) {
+          parsed = out.map((l, idx) => (fenced[idx] ? { kind: 'other' } : parseReconcileLine(l)));
+        }
+        continue;
+      }
+    }
+
     const docHasProse = Array.from(tierStats.values()).some((t) => t.headings.some((h) => h.isProse));
     if (!isNumericFam && fam !== 'cap_alpha' && docHasProse) continue;
 
@@ -2235,25 +2286,31 @@ function reconcileDocumentStructure(lines, opts) {
       const hasSameFamilyParentBucket = (fam === 'half_paren' || fam === 'num_dot') && Array.from(tier.byParentIdx.keys()).some(
         (pIdx) => pIdx >= 0 && parsed[pIdx] && parsed[pIdx].tag && parsed[pIdx].tag.family === fam
       );
-      if (hList.length === 0 && !hasSameFamilyParentBucket) continue;
+      const allFamHeadingsCount = Array.from(tierStats.values()).reduce((acc, t) => acc + t.headings.length, 0);
+      const isUnderEstablishedCapAlpha = fam === 'num_dot' && allFamHeadingsCount > 0 && establishedFamilyLevel.has('cap_alpha') && parLevel === establishedFamilyLevel.get('cap_alpha');
+      if (hList.length === 0 && !hasSameFamilyParentBucket && !isUnderEstablishedCapAlpha) continue;
       if (hList.length === 1 && hList[0].ordinal > 1 && tier.unpromotedCount >= 2) continue;
       if (isNumericFam ? false : hList.some((h) => h.isProse)) continue;
 
-      const minValidLevel = fam === 'cap_alpha' ? 1 : Math.max(2, parLevel + 1);
+      const parentFloor = fam === 'num_dot' && establishedFamilyLevel.has('cap_alpha')
+        ? establishedFamilyLevel.get('cap_alpha') + 1
+        : (fam === 'num_dot' && establishedFamilyLevel.has('roman') ? establishedFamilyLevel.get('roman') + 1 : 0);
+      const minValidLevel = fam === 'cap_alpha' ? 1 : Math.max(2, parLevel + 1, parentFloor);
       const tierTargetLevel = hList.length > 0
         ? Math.min(maxHeadingLevel, Math.max(minValidLevel, Math.min(...hList.map((h) => h.level))))
-        : Math.min(maxHeadingLevel, parLevel + 1);
+        : Math.min(maxHeadingLevel, Math.max(minValidLevel, parLevel + 1));
 
       for (const [parIdx, pBucket] of tier.byParentIdx.entries()) {
         const bh = pBucket.headings;
         const parTagFam = parIdx >= 0 && parsed[parIdx] && parsed[parIdx].tag ? parsed[parIdx].tag.family : '';
-        if (hList.length === 0 && parTagFam !== fam) continue;
+        if (hList.length === 0 && parTagFam !== fam && !isUnderEstablishedCapAlpha) continue;
+        const numMaxLen = (bh.length > 0 || hList.length > 0 || isUnderEstablishedCapAlpha) ? 1200 : 180;
         const candidateUnpromoted = pBucket.unpromoted.filter((uIdx) => {
           const p = parsed[uIdx];
           if (fam === 'full_paren' && isContiguousProseListAt(parsed, uIdx, fenced)) return false;
           const fitsNumericHeading =
             isNumericFam &&
-            p.tag.text.length <= (fam === 'full_paren' ? 62 : 180) &&
+            p.tag.text.length <= (fam === 'full_paren' ? 62 : numMaxLen) &&
             !/%%|\*\*\*/.test(p.tag.text);
           const fitsNonNumericHeading =
             !isNumericFam &&
@@ -2264,7 +2321,7 @@ function reconcileDocumentStructure(lines, opts) {
         });
         // Preserve an already-uniform section if it has zero unpromoted heading-like siblings
         const levelsHere = new Set(bh.map((h) => h.level));
-        if (bh.length > 0 && levelsHere.size === 1 && bh[0].level > parLevel && candidateUnpromoted.length === 0) {
+        if (bh.length > 0 && levelsHere.size === 1 && bh[0].level >= minValidLevel && bh[0].level > parLevel && candidateUnpromoted.length === 0) {
           continue;
         }
         if (bh.length === 0 && pBucket.unpromoted.length > candidateUnpromoted.length && isNumericFam && fam === 'full_paren') {
@@ -2284,6 +2341,9 @@ function reconcileDocumentStructure(lines, opts) {
           const p = parsed[uIdx];
           out[uIdx] = `${'#'.repeat(localTarget)} ${p.tag.text}`;
           changedAny = true;
+        }
+        if (fam === 'num_dot' && (!establishedFamilyLevel.has('num_dot') || localTarget > establishedFamilyLevel.get('num_dot'))) {
+          establishedFamilyLevel.set('num_dot', localTarget);
         }
       }
       docAlignedFamilies.add(fam);
@@ -2327,7 +2387,8 @@ function reconcileDocumentStructure(lines, opts) {
       if (activeCircledOuter && activeCircledOuter.ordinal >= 2 && activeCircledOuter.hadProse && p.tag.ordinal === 1) {
         parentLvl = Math.max(parentLvl, activeCircledOuter.level);
       }
-      const targetLvl = Math.max(2, parentLvl + 1);
+      const circledFloor = establishedFamilyLevel.has('num_dot') ? establishedFamilyLevel.get('num_dot') + 1 : 2;
+      const targetLvl = Math.max(2, circledFloor, parentLvl + 1);
       if (targetLvl <= maxHeadingLevel) {
         out[i] = `${'#'.repeat(targetLvl)} ${p.tag.text}`;
         if (!activeCircledOuter || targetLvl <= activeCircledOuter.level) {
@@ -2398,8 +2459,13 @@ function reconcileDocumentStructure(lines, opts) {
   for (const items of headingFamilyGroups.values()) {
     if (items.length < 2) continue;
     const levels = new Set(items.map((x) => x.level));
-    if (levels.size > 1) {
-      const targetLevel = Math.min(...items.map((x) => x.level));
+    const minCircledFloor = establishedFamilyLevel.has('num_dot')
+      ? Math.min(maxHeadingLevel, establishedFamilyLevel.get('num_dot') + 1)
+      : 0;
+    const targetLevel = minCircledFloor > 0
+      ? Math.min(maxHeadingLevel, Math.max(minCircledFloor, Math.min(...items.map((x) => x.level))))
+      : Math.min(...items.map((x) => x.level));
+    if (levels.size > 1 || (minCircledFloor > 0 && items.some((x) => x.level < targetLevel))) {
       for (const it of items) {
         if (it.level !== targetLevel) {
           out[it.idx] = `${'#'.repeat(targetLevel)} ${it.body}`;
