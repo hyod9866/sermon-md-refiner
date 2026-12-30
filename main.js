@@ -46,6 +46,9 @@ const BOOK_PATTERN = UNIQUE_BOOK_NAMES.map((s) => s.replace(/[.*+?^${}()|[\]\\]/
 
 const DEFAULT_SETTINGS = {
   geminiApiKeys: '',
+  aiProvider: 'auto', // 'auto' | 'gemini' | 'openai' | 'claude'
+  openaiBaseUrl: '',
+  openaiModel: '',
   useMindmapGeminiKey: true,
   geminiModel: 'gemini-2.5-flash',
   useGeminiAi: false,
@@ -4339,21 +4342,46 @@ class SermonMdRefinerSettingTab extends PluginSettingTab {
       }));
 
     new Setting(containerEl)
-      .setName('설교 마인드맵 플러그인의 Gemini 키 자동 연동')
-      .setDesc('켜면 sermon-mindmap 설정에 이미 저장된 Gemini API 키를 자동으로 불러와 함께 사용합니다.')
+      .setName('AI 제공자')
+      .setDesc('자동 감지를 선택하면 키 앞자리(AIza→Gemini, sk-ant-→Claude, sk-→ChatGPT)로 자동 판별합니다.')
+      .addDropdown((d) => d
+        .addOption('auto', '자동 감지 (권장)')
+        .addOption('gemini', 'Google Gemini')
+        .addOption('openai', 'OpenAI (ChatGPT / 호환 API)')
+        .addOption('claude', 'Anthropic (Claude)')
+        .setValue(s.aiProvider || 'auto')
+        .onChange(async (v) => { s.aiProvider = v; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName('Writing Studio (설교 마인드맵) AI 키 자동 연동')
+      .setDesc('켜면 Writing Studio(sermon-mindmap) 설정에 이미 저장된 Gemini / ChatGPT / Claude API 키를 자동으로 불러와 함께 사용합니다.')
       .addToggle((t) => t.setValue(!!s.useMindmapGeminiKey).onChange(async (v) => {
         s.useMindmapGeminiKey = v;
         await this.plugin.saveSettings();
       }));
 
     new Setting(containerEl)
-      .setName('추가 Gemini API 키 (선택)')
-      .setDesc('여러 개를 쉼표(,)나 줄바꿈으로 넣으면 429 할당량 초과 시 자동으로 다음 키로 순환합니다.')
+      .setName('추가 AI API 키 (Gemini / ChatGPT / Claude)')
+      .setDesc('여러 개를 쉼표(,)나 줄바꿈으로 넣으면 할당량 초과 시 자동으로 다음 키로 순환합니다.')
       .addTextArea((t) => {
-        t.setPlaceholder('AIza..., AIza...');
+        t.setPlaceholder('AIza..., sk-..., sk-ant-...');
         t.setValue(s.geminiApiKeys || '');
         t.inputEl.rows = 3;
         t.onChange(async (v) => { s.geminiApiKeys = v; await this.plugin.saveSettings(); });
+      });
+
+    new Setting(containerEl)
+      .setName('OpenAI 호환 서버 주소 / 모델 (선택)')
+      .setDesc('기본 ChatGPT 사용 시 비워두세요. OpenRouter·로컬(Ollama) 등 사용 시 입력합니다.')
+      .addText((t) => {
+        t.setPlaceholder('https://api.openai.com/v1');
+        t.setValue(s.openaiBaseUrl || '');
+        t.onChange(async (v) => { s.openaiBaseUrl = v.trim(); await this.plugin.saveSettings(); });
+      })
+      .addText((t) => {
+        t.setPlaceholder('gpt-4o-mini / claude-sonnet-4-20250514');
+        t.setValue(s.openaiModel || '');
+        t.onChange(async (v) => { s.openaiModel = v.trim(); await this.plugin.saveSettings(); });
       });
 
     new Setting(containerEl)
@@ -4487,6 +4515,21 @@ class SermonMdRefinerPlugin extends Plugin {
     return Array.from(new Set(keys));
   }
 
+  detectProvider(key) {
+    const pref = String(this.settings.aiProvider || 'auto').trim().toLowerCase();
+    if (pref === 'gemini' || pref === 'openai' || pref === 'claude') return pref;
+    const k = String(key || '').trim();
+    if (k.startsWith('sk-ant-')) return 'claude';
+    if (k.startsWith('sk-') || k.startsWith('gsk_') || this.settings.openaiBaseUrl) return 'openai';
+    try {
+      const mm = this.app?.plugins?.plugins?.['sermon-mindmap'];
+      if (this.settings.useMindmapGeminiKey && mm?.settings?.aiProvider && mm.settings.aiProvider !== 'auto') {
+        return mm.settings.aiProvider;
+      }
+    } catch (e) { /* ignore */ }
+    return 'gemini';
+  }
+
   async callGeminiChunk(prompt, keys, abortSignal, reqOpts = {}) {
     const models = Array.from(new Set([
       this.settings.geminiModel || 'gemini-2.5-flash',
@@ -4495,11 +4538,80 @@ class SermonMdRefinerPlugin extends Plugin {
       'gemini-3-flash-preview'
     ]));
     const keyOffset = Number.isFinite(reqOpts.keyOffset) ? reqOpts.keyOffset : 0;
+    const mmSettings = this.settings.useMindmapGeminiKey ? (this.app?.plugins?.plugins?.['sermon-mindmap']?.settings || {}) : {};
+    const effectiveBase = String(this.settings.openaiBaseUrl || mmSettings.openaiBaseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+    const effectiveCustomModel = String(this.settings.openaiModel || mmSettings.openaiModel || '').trim();
 
     let lastErr = null;
-    for (const model of models) {
-      for (let ki = 0; ki < keys.length; ki++) {
-        const key = keys[(ki + keyOffset) % keys.length];
+    for (let ki = 0; ki < keys.length; ki++) {
+      const key = keys[(ki + keyOffset) % keys.length];
+      if (abortSignal && abortSignal.aborted) {
+        const ae = new Error('Aborted');
+        ae.name = 'AbortError';
+        throw ae;
+      }
+      const provider = this.detectProvider(key);
+      if (provider === 'openai') {
+        const model = effectiveCustomModel || 'gpt-4o-mini';
+        try {
+          const res = await requestUrl({
+            url: `${effectiveBase}/chat/completions`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+            body: JSON.stringify({
+              model,
+              temperature: 0.1,
+              max_tokens: Math.min(16384, reqOpts.maxOutputTokens || 16384),
+              messages: [{ role: 'user', content: prompt }]
+            }),
+            throw: false
+          });
+          if (res.status === 200 && res.json) {
+            const txt = res.json?.choices?.[0]?.message?.content || '';
+            if (txt.trim()) {
+              return txt.replace(/^```(?:markdown|md)?\r?\n?/i, '').replace(/\r?\n?```$/i, '').trim();
+            }
+          }
+          lastErr = new Error(`HTTP ${res.status} (${model})`);
+        } catch (err) {
+          lastErr = err;
+        }
+        continue;
+      }
+      if (provider === 'claude') {
+        const model = effectiveCustomModel || 'claude-sonnet-4-20250514';
+        try {
+          const res = await requestUrl({
+            url: 'https://api.anthropic.com/v1/messages',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': key,
+              'anthropic-version': '2023-06-01',
+              'anthropic-dangerous-direct-browser-access': 'true'
+            },
+            body: JSON.stringify({
+              model,
+              temperature: 0.1,
+              max_tokens: Math.min(8192, reqOpts.maxOutputTokens || 8192),
+              messages: [{ role: 'user', content: prompt }]
+            }),
+            throw: false
+          });
+          if (res.status === 200 && res.json) {
+            const txt = (res.json?.content || []).map((c) => c.text || '').join('');
+            if (txt.trim()) {
+              return txt.replace(/^```(?:markdown|md)?\r?\n?/i, '').replace(/\r?\n?```$/i, '').trim();
+            }
+          }
+          lastErr = new Error(`HTTP ${res.status} (${model})`);
+        } catch (err) {
+          lastErr = err;
+        }
+        continue;
+      }
+
+      for (const model of models) {
         if (abortSignal && abortSignal.aborted) {
           const ae = new Error('Aborted');
           ae.name = 'AbortError';
@@ -4533,15 +4645,14 @@ class SermonMdRefinerPlugin extends Plugin {
           }
           lastErr = new Error(`HTTP ${res.status} (${model})`);
           if (res.status !== 429 && res.status !== 503 && res.status !== 404) {
-            // Invalid key / bad request -> try next key
-            continue;
+            break;
           }
         } catch (err) {
           lastErr = err;
         }
       }
     }
-    throw lastErr || new Error('Gemini API 호출에 실패했습니다.');
+    throw lastErr || new Error('AI API 호출에 실패했습니다.');
   }
 
   async refineWithGemini(rawText, mode, customNote, onProgress, abortSignal, headingScope, autoNumberedStyle, stripQuotesOrOpts) {
